@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context caching, explained</title>
+<meta name="description" content="An interactive explanation of tokens, the KV cache, provider prompt caching, TTL economics, compaction and how real coding harnesses keep the cache warm.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#ch1">Skip to chapter 1</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#top">Context caching, explained</a>
+    <nav class="toc" aria-label="Chapters">
+      <button class="toc-toggle" type="button" aria-expanded="false" aria-controls="toc-list">Chapters</button>
+      <ol id="toc-list" class="toc-list">
+        <li><a href="#ch1"><span class="toc-n">1</span> Tokens</a></li>
+        <li><a href="#ch2"><span class="toc-n">2</span> KV cache</a></li>
+        <li><a href="#ch3"><span class="toc-n">3</span> Provider TTLs</a></li>
+        <li><a href="#ch4"><span class="toc-n">4</span> Context rot</a></li>
+        <li><a href="#ch5"><span class="toc-n">5</span> Compaction</a></li>
+        <li><a href="#ch6"><span class="toc-n">6</span> Harnesses</a></li>
+        <li><a href="#ch7"><span class="toc-n">7</span> GPU engines</a></li>
+        <li><a href="#ch8"><span class="toc-n">8</span> Terms &amp; sources</a></li>
+      </ol>
+    </nav>
+  </div>
+  <div class="progress" aria-hidden="true"><div class="progress-bar" id="progress-bar"></div></div>
+</header>
+
+<main id="top">
+
+<section class="hero">
+  <div class="prose">
+    <h1>What the server remembers between your turns</h1>
+    <p class="deck">Every turn, most coding agents send the entire conversation again. Whether that costs a tenth of the price or full price depends on one rule: the provider can only reuse work for the part of the request that is byte-for-byte identical to last time, counted from the very first token.</p>
+  </div>
+  <figure class="hero-fig" aria-label="A request split into cached and new parts">
+    <svg id="hero-strip" viewBox="0 0 1000 120" role="img" aria-label="A request: tools, system and three earlier messages are reused from cache; only the new message is processed at full price."></svg>
+    <figcaption>The amber part was processed on an earlier turn and is read back from cache. Only the slate part on the right is new work. Change one token on the left and everything to its right turns new again.</figcaption>
+  </figure>
+  <div class="fasttrack" role="navigation" aria-label="Choose a starting point">
+    <a class="ft-card" href="#ch1">
+      <span class="ft-title">New to LLM internals?</span>
+      <span class="ft-body">Start at chapter 1: tokens, prefill and why attention is O(n²).</span>
+    </a>
+    <a class="ft-card" href="#ch3">
+      <span class="ft-title">Know tokens and the KV cache?</span>
+      <span class="ft-body">Jump to chapter 3: provider TTLs and what they really cost.</span>
+    </a>
+    <a class="ft-card" href="#ch5">
+      <span class="ft-title">Here for agents?</span>
+      <span class="ft-body">Go to chapter 5: what compaction does on the wire, then chapter 6.</span>
+    </a>
+  </div>
+  <div class="prose">
+    <aside class="note">
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>
+      <p><strong>About the numbers.</strong> Cache multipliers, TTLs, limits and paper results were checked against provider docs, tagged source code and the papers in December 2026. Base prices are not: dollar amounts use an illustrative <span class="num">$3.00</span> per million input tokens and <span class="num">$15.00</span> per million output tokens, which you can change in figure 3. Harness comparisons are modeled from documented defaults, not measured.</p>
+    </aside>
+  </div>
+</section>
+
+<!-- ============================== CH 1 ============================== -->
+<section class="chapter" id="ch1" aria-labelledby="ch1-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 1</p>
+    <h2 id="ch1-h">From text to tokens, prefill and O(n²) attention</h2>
+    <p>A model never sees characters. A <button type="button" class="term" data-term="Tokenizer / vocabulary">tokenizer</button> cuts text into <button type="button" class="term" data-term="Token / token ID">tokens</button>, and each token becomes an integer ID. Most tokenizers use <button type="button" class="term" data-term="Byte pair encoding (BPE)">byte pair encoding</button>: start from single bytes, then repeatedly merge the most frequent adjacent pair into a new vocabulary entry. Frequent English words end up as one token. OpenAI’s rule of thumb is <span class="num">1</span> token ≈ <span class="num">4</span> characters ≈ <span class="num">0.75</span> words of English. JSON and code split into more pieces, because quotes, braces and identifiers rarely merge.</p>
+    <p>The <button type="button" class="term" data-term="Context window">context window</button> is the token span the model can handle in one sequence, input and output together. If the window is <span class="num">200,000</span> tokens and you send <span class="num">190,000</span>, at most <span class="num">10,000</span> are left for the answer.</p>
+    <p>Serving a request has two phases. <button type="button" class="term" data-term="Prefill">Prefill</button> processes every prompt token in parallel and computes, at every layer, a key vector <var>K</var> and a value vector <var>V</var> for each token. Under <button type="button" class="term" data-term="Causal self-attention">causal attention</button>, token <var>i</var> looks at itself and every earlier token, so a prompt of <var>n</var> tokens needs <var>n(n+1)/2</var> query–key pairs per head per layer. That is O(n²) work, and it is what you wait for before the first token appears (<button type="button" class="term" data-term="Time to first token (TTFT)">TTFT</button>). <button type="button" class="term" data-term="Decode">Decode</button> then produces one token per step. Each step computes the new token’s query, key and value, appends that token’s own <var>K</var> and <var>V</var> to the cache, and reads every stored <var>K</var>, <var>V</var>. Reading all that memory for one token of work makes decode limited by memory bandwidth rather than arithmetic (<button type="button" class="term" data-term="Time per output token (TPOT)">TPOT</button>).</p>
+    <p>Those stored keys and values are the <button type="button" class="term" data-term="KV cache">KV cache</button>. Type below and watch the token count, the attention pairs and the memory they need.</p>
+  </div>
+
+  <figure class="figure" id="fig1" aria-labelledby="fig1-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 1</p>
+      <h3 class="fig-title">A live tokenizer and the causal attention mask</h3>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Example text">
+        <button type="button" data-preset="english" aria-pressed="true">Plain English</button>
+        <button type="button" data-preset="json" aria-pressed="false">Verbose JSON</button>
+        <button type="button" data-preset="diff" aria-pressed="false">TypeScript diff</button>
+      </div>
+      <div class="seg" role="group" aria-label="Model size for KV memory">
+        <button type="button" data-kvmodel="small" aria-pressed="true">8B-class</button>
+        <button type="button" data-kvmodel="large" aria-pressed="false">70B-class</button>
+      </div>
+    </div>
+    <label class="field-label" for="tok-input">Text to tokenize</label>
+    <textarea id="tok-input" rows="3" spellcheck="false"></textarea>
+    <div class="tok-chips" id="tok-chips" aria-live="off"></div>
+    <dl class="stats" id="tok-stats"></dl>
+    <div class="fig1-grid">
+      <div class="canvas-wrap">
+        <canvas id="attn-canvas" tabindex="0" aria-label="Causal attention mask. Use left and right arrow keys to choose a query token." role="img"></canvas>
+      </div>
+      <div class="fig1-side" id="attn-side" aria-live="polite"></div>
+    </div>
+    <figcaption id="fig1-cap">Toy byte-level BPE with a few hundred merges learned from a small built-in corpus. Real tokenizers have 100k–200k entries, so English lands nearer 4 characters per token, but the ordering holds: prose merges best, JSON and diffs worst. The matrix shows which pairs causal attention computes (the mask), not the learned weights.</figcaption>
+  </figure>
+
+  <div class="prose">
+    <details class="deeper">
+      <summary>Go deeper: the math and the paper details</summary>
+      <p>Per sequence, a full uncompressed KV cache stores <code>2 × L × n_kv × d_head × n × bytes</code>. The 2 is one key and one value; <var>L</var> is layers, <var>n_kv</var> is KV heads per layer, <var>d_head</var> the head dimension. With 32 layers, 8 KV heads, head dimension 128 and BF16 (2 bytes), each token costs 128 KiB and 32,768 tokens take exactly 4 GiB (Kwon et al., 2023). The 70B-class preset uses 80 layers with the same heads, so 320 KiB per token.</p>
+      <p><button type="button" class="term" data-term="Grouped-query attention (GQA)">Grouped-query attention</button> shrinks <var>n_kv</var> by letting several query heads share one KV head. <button type="button" class="term" data-term="FlashAttention">FlashAttention</button> tiles the computation to cut memory traffic, but the dense prefill compute is still quadratic. Memory grows O(n); prefill compute grows O(n²); each decode step is O(n).</p>
+      <p>Sources: Sennrich et al., ACL 2016 (BPE); Vaswani et al., 2017; Kwon et al., SOSP 2023 §2; Ainslie et al., EMNLP 2023 (GQA); DistServe, OSDI 2024 (prefill vs decode).</p>
+    </details>
+  </div>
+</section>
+
+<!-- ============================== CH 2 ============================== -->
+<section class="chapter" id="ch2" aria-labelledby="ch2-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 2</p>
+    <h2 id="ch2-h">Inside the KV cache: why exact prefix order is everything</h2>
+    <p>Most chat APIs are stateless. The harness (Claude Code, Codex, pi, OpenCode) keeps the transcript and resends all of it on every turn. Stateful or thread APIs, such as OpenAI Responses with <code>previous_response_id</code> or Anthropic message threads (which pi uses by default on direct Anthropic sessions where supported), keep the history server-side instead, so the client sends only the new turn. Either way, the model still runs over the full rendered token sequence. What the provider keeps, for a few minutes, is the KV cache it computed last time: the key and value tensors for each token at each layer. Not the text. A request reuses that work only if an eligible prefix of its rendered tokens exactly matches an entry that is still warm on the server.</p>
+    <p>Those tensors are only reusable under one condition. From the second layer up, token <var>i</var>’s keys and values are computed from a hidden state that has already mixed in tokens <var>0</var> to <var>i−1</var>. Change any earlier token and every later <var>K</var>, <var>V</var> is wrong. So providers do <button type="button" class="term" data-term="Prefix caching">prefix caching</button>: find the <button type="button" class="term" data-term="Longest common prefix">longest common prefix</button> with a stored request, reuse it, and recompute everything after the first difference.</p>
+    <p>The render order matters. Anthropic serializes a request as <code>tools[] → system → messages[]</code>. A tool list that changes invalidates the system prompt and the whole conversation behind it. A timestamp in the system prompt invalidates the conversation. A new message at the end invalidates nothing.</p>
+  </div>
+
+  <figure class="figure" id="fig2" aria-labelledby="fig2-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 2</p>
+      <h3 class="fig-title">Turn 4 on the wire, and what the GPU can reuse</h3>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="What changed since turn 3">
+        <button type="button" data-scn="append" aria-pressed="true">Append turn 4</button>
+        <button type="button" data-scn="timestamp" aria-pressed="false">Timestamp in system</button>
+        <button type="button" data-scn="hotadd" aria-pressed="false">Hot-add an MCP tool</button>
+        <button type="button" data-scn="defer" aria-pressed="false">Defer the tool to the tail</button>
+      </div>
+      <div class="seg" role="group" aria-label="Provider">
+        <button type="button" data-prov="anthropic" aria-pressed="true">Anthropic</button>
+        <button type="button" data-prov="openai" aria-pressed="false">OpenAI GPT-6.2</button>
+        <button type="button" data-prov="gemini4" aria-pressed="false">Gemini 4</button>
+      </div>
+    </div>
+    <p class="scn-desc" id="scn-desc" aria-live="polite"></p>
+    <div class="fig2-grid">
+      <div>
+        <div class="col-head"><span>Request, in render order</span><span>GPU KV blocks</span></div>
+        <ol class="wire" id="wire"></ol>
+      </div>
+      <div class="receipt">
+        <div class="col-head"><span id="usage-title">response.usage</span></div>
+        <pre class="code" id="usage-json"></pre>
+        <dl class="stats stats-tight" id="usage-stats"></dl>
+      </div>
+    </div>
+    <figcaption id="fig2-cap">Turn 3 ended with tools, system and messages 1–3 in cache. Amber blocks are read back from cache. Terracotta blocks were cached but are invalidated and recomputed. Slate blocks are new content, computed for the first time. Both are written to cache. Prices: Anthropic read 0.1×, 5m write 1.25×; OpenAI GPT-6.2 read 0.05×, 30m write 1.25×; Gemini 4 implicit read at 95% off, no write fee, and at least the last 2,050 tokens at the standard rate.</figcaption>
+  </figure>
+
+  <div class="prose">
+    <p>Notice the difference between hit rate and discount. Reading <span class="num">90,000</span> of <span class="num">100,000</span> input tokens at <span class="num">0.1×</span> costs as much as <span class="num">19,000</span> ordinary tokens, because the uncached <span class="num">10,000</span> still pay full price. Manus calls KV-cache hit rate the single most important metric for a production agent, with an average of about <span class="num">100</span> input tokens for every output token. They keep the context append-only, serialize JSON deterministically, and constrain tools with <button type="button" class="term" data-term="Logit masking">logit masking</button> rather than editing the tool list.</p>
+    <details class="deeper">
+      <summary>Go deeper: lookback, minimums and granularity</summary>
+      <p>Anthropic writes a cache entry only at a <code>cache_control</code> breakpoint, and each breakpoint looks back up to 20 positions for an earlier write. An earlier stable boundary only pays off if something already wrote there. Minimum cacheable prefix: 512 tokens on Opus 5.5 and Sonnet 5.5, 1,024 on Opus 4.8 and Sonnet 5, up to 4,096 on older models.</p>
+      <p>OpenAI GPT-5.6 and later need 1,024 visible tokens and report exact eligible tokens. Before 5.6, eligibility and breakpoint intervals depend on the model and request: the original rollout used 1,024 tokens with 128-token increments, GPT-5.5 uses 2,048-token breakpoint intervals, and reported hits are rounded down to 128 tokens. Gemini implicit caching needs 2,048 tokens on 2.5 and 4,096 on Gemini 3 and 4.</p>
+      <p>Other silent invalidators: switching models (separate cache), changing thinking mode or budget on Anthropic, and on GPT-6.2 putting reusable text in top-level <code>instructions</code>, which render after the cacheable prefix. Put it in an initial developer message instead.</p>
+    </details>
+  </div>
+</section>
+
+<!-- ============================== CH 3 ============================== -->
+<section class="chapter" id="ch3" aria-labelledby="ch3-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 3</p>
+    <h2 id="ch3-h">Provider caching and TTL economics</h2>
+    <p>A cache entry lives for a time-to-live (TTL). If the next request comes after it expires, you pay to write it again. Whether a hit restarts the clock depends on the cache type, and each provider prices this differently.</p>
+    <h3 class="sub">Anthropic</h3>
+    <p>You mark up to <span class="num">4</span> <code>cache_control</code> breakpoints. Writing a <span class="num">5m</span> entry costs <span class="num">1.25×</span> the base input price; a <span class="num">1h</span> entry costs <span class="num">2×</span>. Reads cost <span class="num">0.1×</span> on most models, <span class="num">0.05×</span> on Opus 5.5 and Sonnet 5.5, and refresh the entry, so the TTL counts idle time since the last hit. When mixing TTLs, 1h breakpoints must come before 5m ones: a suffix cannot outlive the prefix it depends on. The TTL clock starts when the request starts, so a long generation uses part of it.</p>
+    <h3 class="sub">OpenAI Responses</h3>
+    <p>Caching is automatic. Before GPT-5.6, minimums and breakpoint intervals depend on the model and request: the original rollout matched in <span class="num">128</span>-token increments above <span class="num">1,024</span> tokens, while GPT-5.5 uses <span class="num">2,048</span>-token breakpoint intervals, and reported hits are rounded down to <span class="num">128</span> tokens. Writes had no surcharge, default in-memory retention typically lasted 5–10 idle minutes, and <code>prompt_cache_key</code> was a routing hint. On GPT-5.6 and later, caching needs <span class="num">1,024</span> visible tokens, the default breakpoint sits at the latest eligible message, writes cost <span class="num">1.25×</span> for <span class="num">30m</span> or <span class="num">2.5×</span> for <span class="num">12h</span>, and GPT-6.2 reads cost <span class="num">0.05×</span>. <code>prompt_cache_key</code> is now optional and only partitions cache accounting.</p>
+    <h3 class="sub">Google Gemini</h3>
+    <p>Implicit caching is on by default for Gemini 2.5 and later, with no storage fee: up to <span class="num">90%</span> off on 2.5 and 3, <span class="num">95%</span> off on Gemini 4. Hits are not guaranteed, and Gemini 4 bills at least the last <span class="num">2,050</span> tokens at the standard rate. A <span class="num">1.25×</span> write charge for Gemini 4 is announced for January 12, 2027. Explicit caching on 2.5 and 3 creates a <code>cachedContents/{id}</code> object you reference by name. It lives until the expiration you configure with <code>ttl</code> or <code>expireTime</code> (default <span class="num">1h</span>; you can update it to extend it), not until a read refreshes it. You pay storage rent per token-hour, prorated: <span class="num">$4.50</span> per million tokens per hour on Gemini 3.1 Pro Preview.</p>
+  </div>
+
+  <figure class="figure" id="fig3" aria-labelledby="fig3-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 3</p>
+      <h3 class="fig-title">Which TTL wins for your session shape</h3>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Provider">
+        <button type="button" data-p3="anthropic" aria-pressed="true">Anthropic</button>
+        <button type="button" data-p3="openai" aria-pressed="false">OpenAI GPT-6.2</button>
+        <button type="button" data-p3="gemini31" aria-pressed="false">Gemini 3.1 Pro</button>
+      </div>
+    </div>
+    <div class="sliders">
+      <label class="slider"><span class="sl-top"><span>Shared prefix</span><output id="o-prefix"></output></span>
+        <input type="range" id="s-prefix" min="4000" max="100000" step="1000" value="20000"></label>
+      <label class="slider"><span class="sl-top"><span>Turns</span><output id="o-turns"></output></span>
+        <input type="range" id="s-turns" min="2" max="16" step="1" value="8"></label>
+      <label class="slider"><span class="sl-top"><span>Idle gap between turns</span><output id="o-gap"></output></span>
+        <input type="range" id="s-gap" min="0" max="8" step="1" value="3" aria-describedby="gap-stops"></label>
+      <label class="slider price"><span class="sl-top"><span>Base input price, $ per 1M</span></span>
+        <input type="number" id="s-base" min="0.1" max="100" step="0.1" value="3.00" inputmode="decimal"></label>
+    </div>
+    <p class="gap-stops" id="gap-stops">Gap stops: 1m, 2m, 4m, 7m, 15m, 35m, 1h 5m, 3h, 12h 30m. Each pair of neighbors straddles a TTL: 5m, 30m, 1h or 12h.</p>
+    <p class="callout" id="ttl-callout" aria-live="polite"></p>
+    <div class="fig3-grid">
+      <svg id="cost-chart" class="chart" viewBox="0 0 640 300" role="img" aria-label="Cumulative input cost per strategy by turn"></svg>
+      <table class="totals" id="cost-table"></table>
+    </div>
+    <div class="timeline" id="ttl-timeline" aria-label="Cache state per turn"></div>
+    <div class="legend">
+      <span><i class="sw sw-hit"></i>Prefix read from cache</span>
+      <span><i class="sw sw-partial"></i>Only the pinned part hit</span>
+      <span><i class="sw sw-cold"></i>Expired, written again</span>
+      <span><i class="sw sw-none"></i>Not cached</span>
+    </div>
+    <figcaption id="fig3-cap">Input cost only; output is the same under every strategy. Each turn adds 1,500 tokens. Anthropic reads refresh the entry, and the OpenAI retention windows are modeled the same way, so only the idle gap matters. Gemini implicit is shown at its best case (every turn lands on a warm cache); its worst case equals Uncached. Gemini explicit assumes you set <code>ttl</code> long enough to cover every gap; reads do not extend it.</figcaption>
+  </figure>
+
+  <div class="prose">
+    <details class="deeper">
+      <summary>Go deeper: the cost model</summary>
+      <p>Request <var>k</var> (from 0) carries <var>P + (k+1)·D</var> tokens: prefix <var>P</var> plus <var>k</var> earlier exchanges and the new one, <var>D</var> = 1,500. If the gap is within the TTL, the previous request’s <var>P + k·D</var> tokens are read at the read multiplier and the new <var>D</var> are written. Otherwise all <var>P + (k+1)·D</var> are written again.</p>
+      <p>“1h system + 5m tail” uses two breakpoints. Within 5 minutes it behaves like the 5m pin. Between 5 and 60 minutes the 1h prefix still hits and only the conversation is rewritten. Gemini explicit: every generation that references the cache, turn 1 included, reads the prefix at 0.1× and bills the uncached conversation at 1.0×. Rent accrues as <var>P</var>/1M × $4.50 × hours of each gap, prorated. Example: turn 1 with <var>P</var> = 20,000 and 1,500 new tokens at $3/M bills $0.0105 for the generation, plus rent for however long the cache exists. No separate creation fee is modeled.</p>
+    </details>
+  </div>
+</section>
+
+<!-- ============================== CH 4 ============================== -->
+<section class="chapter" id="ch4" aria-labelledby="ch4-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 4</p>
+    <h2 id="ch4-h">Context rot, lost in the middle, and cache-friendly hygiene</h2>
+    <p>A warm cache makes long context cheap. It does not make it useful. In <em>Lost in the Middle</em> (Liu et al., TACL 2024), GPT-3.5-Turbo answered a 20-document question correctly <span class="num">75.8%</span> of the time when the answer was in document 1, <span class="num">63.2%</span> in document 20, and <span class="num">53.8%</span> in document 10. With no documents at all it scored <span class="num">56.1%</span>: the middle was worse than closed-book.</p>
+    <p><em>RULER</em> (Hsieh et al., 2024) found that only 10 of 17 models claiming at least 32K tokens held its 85.6% bar at 32K; GPT-4’s <button type="button" class="term" data-term="Effective context length">effective length</button> was 64K of a claimed 128K. <em>NoLiMa</em> (Modarressi et al., ICML 2025) removed shared keywords between question and answer: at 32K, 11 of 13 models fell below half their short-context score. Chroma’s <em>Context Rot</em> report (Hong et al., 2025) saw accuracy drop with length across 18 models, faster with distractors. In its retrieval setup, needle position mattered little, so treat the U-curve as task-dependent.</p>
+    <p>So agents try to keep bulky output out of context, without breaking the cache. Three real strategies, each with a cost:</p>
+    <ul class="tight">
+      <li><strong>Stub at ingestion</strong> (MemGPT’s <button type="button" class="term" data-term="Virtual context management">virtual context</button>, Manus). Write the 8,000-token log to disk and append a 150-token pointer. The prefix stays append-only. The model is now blind to the contents and must spend a <code>read_file</code> turn if it needs them.</li>
+      <li><strong><button type="button" class="term" data-term="Observation masking">Observation masking</button></strong> (Anthropic <code>clear_tool_uses</code>, JetBrains). Replace old tool output with a placeholder. In the Complexity Trap study, masking cut cost per SWE-bench instance from <span class="num">$1.29</span> to <span class="num">$0.61</span> while solving about the same number. But editing in place changes the prefix from that slot rightward, so a mid-TTL mask pays to rewrite everything after it. OpenClaw times its pruning to when the cache has already expired.</li>
+      <li><strong>Subagent isolation.</strong> A child agent reads the noisy log in a fresh context and returns a short finding. The parent’s prefix stays clean; the cost moves to the child.</li>
+    </ul>
+  </div>
+
+  <figure class="figure" id="fig4" aria-labelledby="fig4-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 4</p>
+      <h3 class="fig-title">Where the fact sits, and what each strategy does to it</h3>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="How the 8,000-token CI log is handled">
+        <button type="button" data-hy="raw" aria-pressed="true">Keep raw</button>
+        <button type="button" data-hy="stub" aria-pressed="false">Stub at ingestion</button>
+        <button type="button" data-hy="mask" aria-pressed="false">Mask at turn 4</button>
+        <button type="button" data-hy="subagent" aria-pressed="false">Subagent</button>
+      </div>
+      <label class="check"><input type="checkbox" id="need-again" checked> Fact needed again at turn 6</label>
+    </div>
+    <div class="fig4-grid">
+      <div>
+        <label class="slider"><span class="sl-top"><span>Where <code>port: 9091</code> sits in the context</span><output id="o-pos"></output></span>
+          <input type="range" id="s-pos" min="0" max="100" step="1" value="50"></label>
+        <svg id="litm-chart" class="chart" viewBox="0 0 520 260" role="img" aria-label="Accuracy by position of the relevant document"></svg>
+      </div>
+      <div>
+        <p class="vis-status" id="vis-status" aria-live="polite"></p>
+        <div class="ctx-strip" id="ctx-strip" aria-label="Context at turn 6"></div>
+        <table class="totals" id="hy-table"></table>
+      </div>
+    </div>
+    <figcaption id="fig4-cap">Accuracy curve: Liu et al., 20 documents, GPT-3.5-Turbo; dots are measured (documents 1, 10, 20), the dashed line between them is interpolated. Cost model: Anthropic 5m pricing, warm gaps, 6 turns on a 20,000-token base, log arrives before turn 2. Subagent cost includes the child’s uncached 11,000-token read.</figcaption>
+  </figure>
+</section>
+
+<!-- ============================== CH 5 ============================== -->
+<section class="chapter" id="ch5" aria-labelledby="ch5-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 5</p>
+    <h2 id="ch5-h">What happens during compaction, exactly</h2>
+    <p>When the context nears its limit, the harness <button type="button" class="term" data-term="Context compaction">compacts</button> it. Client-side (harness) compaction is two separate API requests with a local rewrite between them. Server-side threshold compaction, covered below the figure, can summarize and continue inside a single API request.</p>
+    <ol class="tight">
+      <li><strong>Summary fork.</strong> The harness sends the same tools, system and history as last turn, plus “summarize this”. The whole prefix is still warm, so it is read at <span class="num">0.1×</span> (or <span class="num">0.05×</span>). The model writes the summary as output.</li>
+      <li><strong>Local rewrite.</strong> The harness replaces the old history with the summary plus a verbatim tail of recent turns. No request is sent.</li>
+      <li><strong>Next turn.</strong> The new request is short, but from the summary onward it is new text, so it is written cold. The old history’s KV blocks stay on the server, matched by nothing, until their TTL runs out.</li>
+    </ol>
+    <p>Whether <code>[tools][system]</code> survive step 3 depends on whether a breakpoint was written right after them. Toggle it.</p>
+  </div>
+
+  <figure class="figure" id="fig5" aria-labelledby="fig5-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 5</p>
+      <h3 class="fig-title">Compaction on the wire, step by step</h3>
+    </div>
+    <div class="controls">
+      <ol class="stepper" id="stepper" aria-label="Compaction steps">
+        <li><button type="button" data-step="0" aria-current="step">Before the wall</button></li>
+        <li><button type="button" data-step="1">Summary fork</button></li>
+        <li><button type="button" data-step="2">Local rewrite</button></li>
+        <li><button type="button" data-step="3">Next turn</button></li>
+      </ol>
+      <div class="seg" role="group" aria-label="System breakpoint">
+        <button type="button" data-pin="1" aria-pressed="true">System pinned (1h)</button>
+        <button type="button" data-pin="0" aria-pressed="false">Tail breakpoint only</button>
+      </div>
+    </div>
+    <p class="scn-desc" id="cmp-desc" aria-live="polite"></p>
+    <div class="fig5-grid">
+      <div>
+        <div class="col-head"><span>messages[] the harness holds</span></div>
+        <ol class="msgs" id="cmp-msgs"></ol>
+      </div>
+      <div>
+        <div class="col-head"><span id="cmp-kv-head">Active window &amp; server KV</span></div>
+        <div class="kvbar" id="cmp-kv"></div>
+        <div id="cmp-legend"></div>
+      </div>
+      <div class="cmp-out" id="cmp-receipts"></div>
+    </div>
+    <figcaption id="fig5-cap">160,000 tokens before compaction (tools 4k, system 3k, history 153k) in a 200k window. Summary 5k, verbatim tail 15k, next message 1k. Anthropic pricing: read 0.1×, write 1.25×, output at the illustrative $15 per million.</figcaption>
+  </figure>
+
+  <div class="prose">
+    <p>Measure the two requests separately. One reads a long warm prefix; the other writes a new short one. Providers also offer compaction on the server. Anthropic threshold compaction (<code>compact_20260112</code>, beta <code>compact-2026-01-12</code>, default trigger 150k input tokens) runs inside a single request: the API emits a <code>compaction</code> block and continues generating by default, and you sum <code>usage.iterations</code> to see the summary pass. Anthropic on-demand compaction (<code>compaction: {"type": "summarize"}</code>, beta <code>compact-2026-09-04</code>) is a separate request that returns a signed <code>compaction</code> block you replay. OpenAI’s standalone <code>POST /v1/responses/compact</code> returns an opaque <code>encrypted_content</code> item; inside a regular Responses request, <code>context_management</code> with a <code>compact_threshold</code> triggers compaction server-side, and appending <code>{"type": "compaction_trigger"}</code> asks for it immediately.</p>
+    <details class="deeper">
+      <summary>Go deeper: why the unpinned case loses even tools and system</summary>
+      <p>Anthropic stores entries only where a breakpoint wrote one. If your only breakpoint moves with the conversation tail, no entry ends right after the system prompt. On the next turn the new tail breakpoint looks back up to 20 positions for an earlier write, finds none that match, and everything is written again. A separate breakpoint after the system prompt, written on an earlier turn, survives the history swap. Pinning it at 1h also survives an idle gap.</p>
+    </details>
+  </div>
+</section>
+
+<!-- ============================== CH 6 ============================== -->
+<section class="chapter" id="ch6" aria-labelledby="ch6-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 6</p>
+    <h2 id="ch6-h">Real harnesses, side by side</h2>
+    <p>Same incident for every harness: a 160,000-token coding session hits its compaction threshold. The mechanics come from provider docs and tagged source (Claude Code docs, Codex <code>rust-v0.177.4</code>, pi <code>v1.10.0</code>, OpenCode <code>v1.2.15</code> and <code>v2.5.1</code>). The bars run each harness’s documented defaults through the chapter 5 model.</p>
+  </div>
+
+  <figure class="figure" id="fig6" aria-labelledby="fig6-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 6</p>
+      <h3 class="fig-title">Four harnesses, one compaction event</h3>
+    </div>
+    <div class="controls">
+      <div class="seg" role="tablist" aria-label="Harness">
+        <button type="button" role="tab" id="tab-claude" aria-controls="harness-panel" data-h="claude" aria-selected="true" tabindex="0">Claude Code</button>
+        <button type="button" role="tab" id="tab-codex" aria-controls="harness-panel" data-h="codex" aria-selected="false" tabindex="-1">Codex CLI</button>
+        <button type="button" role="tab" id="tab-pi" aria-controls="harness-panel" data-h="pi" aria-selected="false" tabindex="-1">pi v1.10</button>
+        <button type="button" role="tab" id="tab-opencode" aria-controls="harness-panel" data-h="opencode" aria-selected="false" tabindex="-1">OpenCode</button>
+        <button type="button" role="tab" id="tab-table" aria-controls="harness-panel" data-h="table" aria-selected="false" tabindex="-1">Side by side</button>
+      </div>
+    </div>
+    <div class="harness" id="harness-panel" role="tabpanel" aria-labelledby="tab-claude"></div>
+    <figcaption id="fig6-cap">Modeled, not measured: base $3/M input, $15/M output. 160k is a normalized comparison point used for all four harnesses, not each one’s default trigger; Claude Code’s documented auto-compaction on native 1M-context models fires around 367k (a 400k auto window). Assumptions per harness are listed under the bars. pi’s system prefix is assumed not separately pinned, which is why its next turn starts cold (0% hit). OpenCode v1.2.15’s prune is a local edit, not a request; its bar segment is the extra cost of writing instead of reading the re-rendered tokens on the next turn.</figcaption>
+  </figure>
+</section>
+
+<!-- ============================== CH 7 ============================== -->
+<section class="chapter" id="ch7" aria-labelledby="ch7-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 7</p>
+    <h2 id="ch7-h">Under the hood: what the serving engine does</h2>
+    <p>Everything so far was API surface. Below it, an inference engine such as vLLM or SGLang decides where KV blocks live in GPU memory, which to keep, and which requests share them. You do not control these from the API, but they explain why caching exists and why it expires. The three toys below are schematic: they show the mechanism, with the papers’ measured results alongside.</p>
+  </div>
+
+  <figure class="figure" id="fig7a" aria-labelledby="fig7a-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 7a</p>
+      <h3 class="fig-title">Attention sinks in a sliding window</h3>
+    </div>
+    <div class="controls">
+      <label class="slider grow"><span class="sl-top"><span>Tokens streamed</span><output id="o-stream"></output></span>
+        <input type="range" id="s-stream" min="512" max="8192" step="256" value="4096"></label>
+      <div class="seg" role="group" aria-label="Sink tokens">
+        <button type="button" data-sink="0" aria-pressed="true">Sinks off</button>
+        <button type="button" data-sink="1" aria-pressed="false">Keep first 4 tokens</button>
+      </div>
+    </div>
+    <svg id="sink-svg" class="chart" viewBox="0 0 640 220" role="img" aria-label="Attention mass per KV slot"></svg>
+    <p class="vis-status" id="sink-status" aria-live="polite"></p>
+    <figcaption id="fig7a-cap">Window of 2,048 tokens. Softmax must put its attention mass somewhere; models learn to park it on the first tokens, which every later query can see. Evict them and the mass lands on whatever remains. Xiao et al. (ICLR 2024) kept the first 4 tokens plus a recent window and streamed 4 million tokens stably, up to 22.2× faster than recomputing. Column heights are schematic.</figcaption>
+  </figure>
+
+  <figure class="figure" id="fig7b" aria-labelledby="fig7b-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 7b</p>
+      <h3 class="fig-title">PagedAttention: 64 blocks of GPU memory</h3>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Allocation">
+        <button type="button" data-alloc="contig" aria-pressed="true">Contiguous reservation</button>
+        <button type="button" data-alloc="paged" aria-pressed="false">Paged, 16-token blocks</button>
+      </div>
+      <button type="button" class="btn" id="decode-step">Decode +16 tok each (+48 total)</button>
+      <button type="button" class="btn btn-quiet" id="decode-reset">Reset</button>
+    </div>
+    <div class="fig7b-grid">
+      <div class="vram" id="vram" role="img" aria-label="GPU memory blocks"></div>
+      <div>
+        <dl class="stats stats-tight" id="vram-stats"></dl>
+        <div class="legend legend-col">
+          <span><i class="sw sw-a"></i>Request A</span>
+          <span><i class="sw sw-b"></i>Request B</span>
+          <span><i class="sw sw-c"></i>Request C</span>
+          <span><i class="sw sw-waste"></i>Reserved, unused</span>
+          <span><i class="sw sw-free"></i>Free</span>
+        </div>
+      </div>
+    </div>
+    <figcaption id="fig7b-cap">Contiguous mode reserves 20 blocks (320 tokens) per request up front. Paged mode allocates a block only when a request needs it, anywhere in memory. Kwon et al. (SOSP 2023) measured 20.4–38.2% of KV memory holding real token states in contiguous baselines versus 96.3% in vLLM, and 2–4× throughput.</figcaption>
+  </figure>
+
+  <figure class="figure" id="fig7c" aria-labelledby="fig7c-cap">
+    <div class="fig-head">
+      <p class="fig-label">Figure 7c</p>
+      <h3 class="fig-title">RadixAttention: agents sharing one prefix</h3>
+    </div>
+    <div class="controls">
+      <button type="button" class="btn" id="agent-add">Add agent</button>
+      <button type="button" class="btn btn-quiet" id="agent-remove">Remove agent</button>
+      <button type="button" class="btn btn-quiet" id="agent-reset">Reset</button>
+    </div>
+    <svg id="radix-svg" class="chart" viewBox="0 0 640 240" role="img" aria-label="Radix tree of shared prefix and agent branches"></svg>
+    <dl class="stats" id="radix-stats"></dl>
+    <figcaption id="fig7c-cap">Each agent sends the same 4,000-token system prompt and repo docs, then its own 2,000-token task. A radix tree stores the shared trunk once and evicts cold leaves least-recently-used first. Zheng et al. (NeurIPS 2024) reported 50–99% prompt-token hit rates and up to 6.4× throughput. KV memory uses the 8B-class figure from chapter 1 (128 KiB per token).</figcaption>
+  </figure>
+</section>
+
+<!-- ============================== CH 8 ============================== -->
+<section class="chapter" id="ch8" aria-labelledby="ch8-h">
+  <div class="prose">
+    <p class="ch-num">Chapter 8</p>
+    <h2 id="ch8-h">35 terms, 13 papers, and where to watch for changes</h2>
+    <p>These are the words papers and changelogs use. Terms in the chapters above link here.</p>
+  </div>
+  <div class="wide">
+    <div class="controls">
+      <label class="search"><span class="visually-hidden">Search terms</span>
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+        <input type="search" id="term-search" placeholder="Search terms" autocomplete="off"></label>
+      <div class="seg" role="group" aria-label="Difficulty">
+        <button type="button" data-tier="All" aria-pressed="true">All</button>
+        <button type="button" data-tier="Beginner" aria-pressed="false">Beginner</button>
+        <button type="button" data-tier="Intermediate" aria-pressed="false">Intermediate</button>
+        <button type="button" data-tier="Advanced" aria-pressed="false">Advanced</button>
+      </div>
+      <span class="count" id="term-count" aria-live="polite"></span>
+    </div>
+    <dl class="glossary" id="glossary"></dl>
+
+    <h3 class="sub wide-sub">Papers behind the numbers</h3>
+    <ul class="papers" id="papers"></ul>
+
+    <h3 class="sub wide-sub">Frontier radar: where changes land first</h3>
+    <p class="radar-intro">Provider changelogs announce API behavior. Tagged source tells you what a harness actually does. Independent writers test both within days.</p>
+    <div class="radar" id="radar"></div>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="prose">
+    <p>Facts checked against provider docs, tagged harness source and the cited papers on December 13, 2026. Dollar amounts use illustrative base prices; harness comparisons are modeled. Pure static page, no tracking.</p>
+  </div>
+</footer>
+
+<div class="popover" id="popover" role="dialog" aria-modal="false" aria-labelledby="pop-term" hidden>
+  <button type="button" class="pop-close" id="pop-close" aria-label="Close definition"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  <p class="pop-term" id="pop-term"></p>
+  <p class="pop-def" id="pop-def"></p>
+  <a class="pop-link" id="pop-link" href="#ch8">Open in the glossary</a>
+</div>
+
+<script src="data.js"></script>
+<script src="model.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
